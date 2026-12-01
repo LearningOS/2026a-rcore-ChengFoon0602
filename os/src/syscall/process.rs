@@ -1,8 +1,8 @@
 //! Process management syscalls
-use crate::{
-    task::{exit_current_and_run_next, suspend_current_and_run_next},
-    timer::get_time_us,
+use crate::task::{
+    exit_current_and_run_next, get_syscall_count, suspend_current_and_run_next,
 };
+use crate::timer::get_time_us;
 
 #[repr(C)]
 #[derive(Debug)]
@@ -38,8 +38,22 @@ pub fn sys_get_time(ts: *mut TimeVal, _tz: usize) -> isize {
     0
 }
 
-// TODO: implement the syscall
-pub fn sys_trace(_trace_request: usize, _id: usize, _data: usize) -> isize {
-    trace!("kernel: sys_trace");
-    -1
+/// 追踪当前任务的系统调用
+/// - 0：把 id 当 *const u8，返回该地址的字节
+/// - 1：把 id 当 *mut u8，把 data 最低字节写进去，返回 0
+/// - 2：返回当前任务调用编号为 id 的 syscall 的次数（含本次）
+/// - 其他：-1
+pub fn sys_trace(trace_request: usize, id: usize, data: usize) -> isize {
+    match trace_request {
+        0 => unsafe { *(id as *const u8) as isize },
+        1 => {
+            unsafe {
+                *(id as *mut u8) = data as u8;
+            }
+            0
+        }
+        2 => get_syscall_count(id),
+        _ => -1,
+    }
 }
+
