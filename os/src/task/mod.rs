@@ -14,9 +14,12 @@ mod switch;
 #[allow(clippy::module_inception)]
 mod task;
 
+use crate::config::{MAX_SYSCALL_NUM, PAGE_SIZE};
+use crate::mm::{MapPermission, VirtAddr, VirtPageNum};   // 新增
 use crate::loader::{get_app_data, get_num_app};
 use crate::sync::UPSafeCell;
 use crate::trap::TrapContext;
+use alloc::vec;                                  // 新增，为了 vec! 宏
 use alloc::vec::Vec;
 use lazy_static::*;
 use switch::__switch;
@@ -46,6 +49,8 @@ struct TaskManagerInner {
     tasks: Vec<TaskControlBlock>,
     /// id of current `Running` task
     current_task: usize,
+     /// 每个任务对每个 syscall 的调用次数
+    syscall_cnt: Vec<[u32; MAX_SYSCALL_NUM]>,    // 新增
 }
 
 lazy_static! {
@@ -64,6 +69,7 @@ lazy_static! {
                 UPSafeCell::new(TaskManagerInner {
                     tasks,
                     current_task: 0,
+                    syscall_cnt: vec![[0; MAX_SYSCALL_NUM]; num_app],   // 新增
                 })
             },
         }
@@ -153,6 +159,66 @@ impl TaskManager {
             panic!("All applications completed!");
         }
     }
+    /// 匿名映射：把 [start, start+len) 映射到新分配的物理页
+    pub fn mmap(&self, start: usize, len: usize, prot: usize) -> isize {
+        if start % PAGE_SIZE != 0 || prot & !0x7 != 0 || prot & 0x7 == 0 {
+            return -1;
+        }
+        let mut inner = self.inner.exclusive_access();
+        let cur = inner.current_task;
+        let task = &mut inner.tasks[cur];
+
+        let start_vpn = start / PAGE_SIZE;
+        let end_vpn = (start + len + PAGE_SIZE - 1) / PAGE_SIZE;
+
+        // 区间内不能已有映射
+        for i in start_vpn..end_vpn {
+            if let Some(pte) = task.memory_set.translate(VirtPageNum(i)) {
+                if pte.is_valid() {
+                    return -1;
+                }
+            }
+        }
+
+        if end_vpn > start_vpn {
+            let mut perm = MapPermission::U;
+            if prot & 0b001 != 0 {
+                perm |= MapPermission::R;
+            }
+            if prot & 0b010 != 0 {
+                perm |= MapPermission::W;
+            }
+            if prot & 0b100 != 0 {
+                perm |= MapPermission::X;
+            }
+            task.memory_set
+                .insert_framed_area(VirtAddr::from(start), VirtAddr::from(start + len), perm);
+        }
+        0
+    }
+
+    /// 解除 [start, start+len) 的映射，要求区间内每页都已映射
+    pub fn munmap(&self, start: usize, len: usize) -> isize {
+        if start % PAGE_SIZE != 0 {
+            return -1;
+        }
+        let mut inner = self.inner.exclusive_access();
+        let cur = inner.current_task;
+        let task = &mut inner.tasks[cur];
+
+        let start_vpn = start / PAGE_SIZE;
+        let end_vpn = (start + len + PAGE_SIZE - 1) / PAGE_SIZE;
+
+        for i in start_vpn..end_vpn {
+            match task.memory_set.translate(VirtPageNum(i)) {
+                Some(pte) if pte.is_valid() => {}
+                _ => return -1,
+            }
+        }
+        task.memory_set
+            .unmap_pages(VirtPageNum(start_vpn), VirtPageNum(end_vpn));
+        0
+    }
 }
 
 /// Run the first task in task list.
@@ -202,3 +268,36 @@ pub fn current_trap_cx() -> &'static mut TrapContext {
 pub fn change_program_brk(size: i32) -> Option<usize> {
     TASK_MANAGER.change_current_program_brk(size)
 }
+
+/// 记录一次系统调用。必须在 `syscall()` 分发之前调用，
+/// 这样 sys_trace 查自己（410）时，本次调用也已经算进去了。
+pub fn inc_syscall_count(syscall_id: usize) {
+    if syscall_id >= MAX_SYSCALL_NUM {
+        return;
+    }
+    let mut inner = TASK_MANAGER.inner.exclusive_access();
+    let cur = inner.current_task;
+    inner.syscall_cnt[cur][syscall_id] += 1;
+}
+
+/// 查询当前任务对 `syscall_id` 的调用次数
+pub fn get_syscall_count(syscall_id: usize) -> isize {
+    if syscall_id >= MAX_SYSCALL_NUM {
+        return 0;
+    }
+    let inner = TASK_MANAGER.inner.exclusive_access();
+    let cur = inner.current_task;
+    inner.syscall_cnt[cur][syscall_id] as isize
+}
+
+/// 当前任务的匿名映射
+pub fn mmap(start: usize, len: usize, prot: usize) -> isize {
+    TASK_MANAGER.mmap(start, len, prot)
+}
+
+/// 当前任务的解除映射
+pub fn munmap(start: usize, len: usize) -> isize {
+    TASK_MANAGER.munmap(start, len)
+}
+
+
