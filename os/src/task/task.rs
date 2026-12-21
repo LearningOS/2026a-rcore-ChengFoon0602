@@ -1,8 +1,9 @@
 //! Types related to task management & Functions for completely changing TCB
 use super::TaskContext;
 use super::{kstack_alloc, pid_alloc, KernelStack, PidHandle};
-use crate::config::TRAP_CONTEXT_BASE;
-use crate::mm::{MemorySet, PhysPageNum, VirtAddr, KERNEL_SPACE};
+use crate::config::{BIG_STRIDE, TRAP_CONTEXT_BASE};
+use crate::config::PAGE_SIZE;
+use crate::mm::{MemorySet, PhysPageNum, MapPermission, VirtAddr, VirtPageNum, KERNEL_SPACE};
 use crate::sync::UPSafeCell;
 use crate::trap::{trap_handler, TrapContext};
 use alloc::sync::{Arc, Weak};
@@ -68,6 +69,13 @@ pub struct TaskControlBlockInner {
 
     /// Program break
     pub program_brk: usize,
+    
+    /// stride 调度：累计步数
+    pub stride: usize,
+    /// stride 调度：优先级（>= 2）
+    pub priority: usize,
+    /// stride 调度：每次被调度后的步长 = BIG_STRIDE / priority
+    pub pass: usize,
 }
 
 impl TaskControlBlockInner {
@@ -118,6 +126,10 @@ impl TaskControlBlock {
                     exit_code: 0,
                     heap_bottom: user_sp,
                     program_brk: user_sp,
+                    // new()（initproc）：初始 stride = 0，priority = 16
+                    stride: 0,
+                    priority: 16,
+                    pass: BIG_STRIDE / 16,
                 })
             },
         };
@@ -191,6 +203,10 @@ impl TaskControlBlock {
                     exit_code: 0,
                     heap_bottom: parent_inner.heap_bottom,
                     program_brk: parent_inner.program_brk,
+                    // fork()：子进程继承父进程的 priority 与 pass
+                    stride: 0,
+                    priority: parent_inner.priority,
+                    pass: parent_inner.pass,
                 })
             },
         });
@@ -205,6 +221,57 @@ impl TaskControlBlock {
         // **** release child PCB
         // ---- release parent PCB
     }
+    /// 新建子进程，直接执行给定的 ELF（不复制父进程地址空间）
+    pub fn spawn(self: &Arc<Self>, elf_data: &[u8]) -> Arc<TaskControlBlock> {
+        let mut parent_inner = self.inner_exclusive_access();
+
+        let (memory_set, user_sp, entry_point) = MemorySet::from_elf(elf_data);
+        let trap_cx_ppn = memory_set
+            .translate(VirtAddr::from(TRAP_CONTEXT_BASE).into())
+            .unwrap()
+            .ppn();
+
+        let pid_handle = pid_alloc();
+        let kernel_stack = kstack_alloc();
+        let kernel_stack_top = kernel_stack.get_top();
+
+        let task_control_block = Arc::new(TaskControlBlock {
+            pid: pid_handle,
+            kernel_stack,
+            inner: unsafe {
+                UPSafeCell::new(TaskControlBlockInner {
+                    trap_cx_ppn,
+                    base_size: user_sp,
+                    task_cx: TaskContext::goto_trap_return(kernel_stack_top),
+                    task_status: TaskStatus::Ready,
+                    memory_set,
+                    parent: Some(Arc::downgrade(self)),
+                    children: Vec::new(),
+                    exit_code: 0,
+                    heap_bottom: user_sp,
+                    program_brk: user_sp,
+                    // spawn()：新进程用默认优先级
+                    stride: 0,
+                    priority: 16,
+                    pass: BIG_STRIDE / 16,
+                })
+            },
+        });
+
+        // 新进程的 TrapContext：入口、用户栈、内核页表 token、内核栈顶
+        let trap_cx = task_control_block.inner_exclusive_access().get_trap_cx();
+        *trap_cx = TrapContext::app_init_context(
+            entry_point,
+            user_sp,
+            KERNEL_SPACE.exclusive_access().token(),
+            kernel_stack_top,
+            trap_handler as usize,
+        );
+
+        parent_inner.children.push(task_control_block.clone());
+        task_control_block
+    }
+
 
     /// get pid of process
     pub fn getpid(&self) -> usize {
@@ -235,6 +302,74 @@ impl TaskControlBlock {
         } else {
             None
         }
+    }
+    
+    /// 设置优先级；prio < 2 视为非法
+    pub fn set_priority(&self, prio: isize) -> isize {
+        if prio < 2 {
+            return -1;
+        }
+        let mut inner = self.inner_exclusive_access();
+        inner.priority = prio as usize;
+        inner.pass = BIG_STRIDE / prio as usize;
+        prio
+    }
+
+    /// 匿名映射：[start, start+len) 映射到新分配的物理页
+    pub fn mmap(&self, start: usize, len: usize, prot: usize) -> isize {
+        if start % PAGE_SIZE != 0 || prot & !0x7 != 0 || prot & 0x7 == 0 {
+            return -1;
+        }
+        let mut inner = self.inner_exclusive_access();
+        let start_vpn = start / PAGE_SIZE;
+        let end_vpn = (start + len + PAGE_SIZE - 1) / PAGE_SIZE;
+
+        // 区间内不能已有映射
+        for i in start_vpn..end_vpn {
+            if let Some(pte) = inner.memory_set.translate(VirtPageNum(i)) {
+                if pte.is_valid() {
+                    return -1;
+                }
+            }
+        }
+
+        if end_vpn > start_vpn {
+            let mut perm = MapPermission::U;
+            if prot & 0b001 != 0 {
+                perm |= MapPermission::R;
+            }
+            if prot & 0b010 != 0 {
+                perm |= MapPermission::W;
+            }
+            if prot & 0b100 != 0 {
+                perm |= MapPermission::X;
+            }
+            inner
+                .memory_set
+                .insert_framed_area(VirtAddr(start), VirtAddr(start + len), perm);
+        }
+        0
+    }
+
+    /// 解除 [start, start+len) 的映射，要求区间内每页都已映射
+    pub fn munmap(&self, start: usize, len: usize) -> isize {
+        if start % PAGE_SIZE != 0 {
+            return -1;
+        }
+        let mut inner = self.inner_exclusive_access();
+        let start_vpn = start / PAGE_SIZE;
+        let end_vpn = (start + len + PAGE_SIZE - 1) / PAGE_SIZE;
+
+        for i in start_vpn..end_vpn {
+            match inner.memory_set.translate(VirtPageNum(i)) {
+                Some(pte) if pte.is_valid() => {}
+                _ => return -1,
+            }
+        }
+        inner
+            .memory_set
+            .unmap_pages(VirtPageNum(start_vpn), VirtPageNum(end_vpn));
+        0
     }
 }
 

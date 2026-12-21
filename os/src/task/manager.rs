@@ -9,23 +9,41 @@ pub struct TaskManager {
     ready_queue: VecDeque<Arc<TaskControlBlock>>,
 }
 
-/// A simple FIFO scheduler.
 impl TaskManager {
-    ///Creat an empty TaskManager
+    /// Create an empty TaskManager
     pub fn new() -> Self {
         Self {
             ready_queue: VecDeque::new(),
         }
     }
+    
     /// Add process back to ready queue
     pub fn add(&mut self, task: Arc<TaskControlBlock>) {
         self.ready_queue.push_back(task);
     }
-    /// Take a process out of the ready queue
+
+    /// 选出 stride 最小的任务，并让它前进一个 pass
     pub fn fetch(&mut self) -> Option<Arc<TaskControlBlock>> {
-        self.ready_queue.pop_front()
+        if self.ready_queue.is_empty() {
+            return None;
+        }
+        let mut best = 0usize;
+        let mut best_stride = usize::MAX;
+        for (i, task) in self.ready_queue.iter().enumerate() {
+            let s = task.inner_exclusive_access().stride;
+            if s < best_stride {
+                best_stride = s;
+                best = i;
+            }
+        }
+        let task = self.ready_queue.remove(best).unwrap();
+        let mut inner = task.inner_exclusive_access();
+        inner.stride += inner.pass;
+        drop(inner);
+        Some(task)
     }
 }
+
 
 lazy_static! {
     /// TASK_MANAGER instance through lazy_static!
