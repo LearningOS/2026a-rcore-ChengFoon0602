@@ -318,6 +318,43 @@ impl MemorySet {
             false
         }
     }
+        /// 解除 [start_vpn, end_vpn) 的映射，并把涉及的 MapArea 裁剪/拆分
+    pub fn unmap_pages(&mut self, start_vpn: VirtPageNum, end_vpn: VirtPageNum) {
+        let mut rebuilt: Vec<MapArea> = Vec::new();
+        for mut area in self.areas.drain(..) {
+            let a_s = area.vpn_range.get_start();
+            let a_e = area.vpn_range.get_end();
+            if a_e <= start_vpn || a_s >= end_vpn {
+                rebuilt.push(area);
+                continue;
+            }
+            let cut_s = if a_s > start_vpn { a_s } else { start_vpn };
+            let cut_e = if a_e < end_vpn { a_e } else { end_vpn };
+
+            // 按页边界把 frame 切成左段 / 中段（丢弃）/ 右段
+            let right_frames = area.data_frames.split_off(&cut_e);
+            let _dead = area.data_frames.split_off(&cut_s);
+
+            let mut v = cut_s;
+            while v < cut_e {
+                self.page_table.unmap(v);
+                v.step();
+            }
+
+            if a_s < cut_s {
+                let mut left = MapArea::new(a_s.into(), cut_s.into(), area.map_type, area.map_perm);
+                left.data_frames = core::mem::take(&mut area.data_frames);
+                rebuilt.push(left);
+            }
+            if cut_e < a_e {
+                let mut right = MapArea::new(cut_e.into(), a_e.into(), area.map_type, area.map_perm);
+                right.data_frames = right_frames;
+                rebuilt.push(right);
+            }
+        }
+        self.areas = rebuilt;
+    }
+
 }
 /// map area structure, controls a contiguous piece of virtual memory
 pub struct MapArea {

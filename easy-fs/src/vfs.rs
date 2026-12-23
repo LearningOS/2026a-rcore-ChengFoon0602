@@ -155,6 +155,104 @@ impl Inode {
             v
         })
     }
+        /// Get inode id of current inode
+    pub fn ino(&self) -> u32 {
+        let fs = self.fs.lock();
+        fs.get_inode_id(self.block_id as u32, self.block_offset)
+    }
+
+    /// Get number of hard links of current inode
+    pub fn nlink(&self) -> u32 {
+        self.read_disk_inode(|disk_inode| disk_inode.nlink)
+    }
+
+    /// Whether current inode is a directory
+    pub fn is_dir(&self) -> bool {
+        self.read_disk_inode(|disk_inode| disk_inode.is_dir())
+    }
+
+    /// Add a hard link named `name` in current directory pointing to `inode`
+    pub fn link(&self, name: &str, inode: &Arc<Inode>) -> bool {
+        let inode_id = inode.ino();
+        if self
+            .read_disk_inode(|disk_inode| self.find_inode_id(name, disk_inode))
+            .is_some()
+        {
+            return false;
+        }
+        let mut fs = self.fs.lock();
+        self.modify_disk_inode(|disk_inode| {
+            assert!(disk_inode.is_dir());
+            let file_count = (disk_inode.size as usize) / DIRENT_SZ;
+            let new_size = (file_count + 1) * DIRENT_SZ;
+            self.increase_size(new_size as u32, disk_inode, &mut fs);
+            let dirent = DirEntry::new(name, inode_id);
+            disk_inode.write_at(file_count * DIRENT_SZ, dirent.as_bytes(), &self.block_device);
+        });
+        inode.modify_disk_inode(|disk_inode| {
+            disk_inode.nlink += 1;
+        });
+        block_cache_sync_all();
+        true
+    }
+
+    /// Remove directory entry `name`; reclaim the inode if nlink drops to 0
+    pub fn unlink(&self, name: &str) -> bool {
+        let inode_id = match self.read_disk_inode(|disk_inode| self.find_inode_id(name, disk_inode)) {
+            Some(id) => id,
+            None => return false,
+        };
+        // 删除目录项：用最后一条覆盖要删的，然后 size 减少一个 DIRENT_SZ
+        self.modify_disk_inode(|disk_inode| {
+            assert!(disk_inode.is_dir());
+            let file_count = (disk_inode.size as usize) / DIRENT_SZ;
+            let mut idx = 0;
+            for i in 0..file_count {
+                let mut dirent = DirEntry::empty();
+                assert_eq!(
+                    disk_inode.read_at(i * DIRENT_SZ, dirent.as_bytes_mut(), &self.block_device),
+                    DIRENT_SZ,
+                );
+                if dirent.name() == name {
+                    idx = i;
+                    break;
+                }
+            }
+            let last = file_count - 1;
+            if idx != last {
+                let mut last_dirent = DirEntry::empty();
+                disk_inode.read_at(last * DIRENT_SZ, last_dirent.as_bytes_mut(), &self.block_device);
+                disk_inode.write_at(idx * DIRENT_SZ, last_dirent.as_bytes(), &self.block_device);
+            }
+            disk_inode.size -= DIRENT_SZ as u32;
+        });
+
+        // 找到目标 inode，nlink 减一
+        let (block_id, block_offset) = {
+            let fs = self.fs.lock();
+            fs.get_disk_inode_pos(inode_id)
+        };
+        let inode = Arc::new(Self::new(
+            block_id,
+            block_offset,
+            self.fs.clone(),
+            self.block_device.clone(),
+        ));
+        let nlink = inode.modify_disk_inode(|disk_inode| {
+            if disk_inode.nlink > 0 {
+                disk_inode.nlink -= 1;
+            }
+            disk_inode.nlink
+        });
+        if nlink == 0 {
+            inode.clear(); // 释放数据块并把数据块 bitmap 归还
+            let mut fs = self.fs.lock();
+            fs.dealloc_inode(inode_id);
+        }
+        block_cache_sync_all();
+        true
+    }
+
     /// Read data from current inode
     pub fn read_at(&self, offset: usize, buf: &mut [u8]) -> usize {
         let _fs = self.fs.lock();

@@ -21,9 +21,25 @@ impl TaskManager {
     pub fn add(&mut self, task: Arc<TaskControlBlock>) {
         self.ready_queue.push_back(task);
     }
-    /// Take a process out of the ready queue
+        /// Take the task with the smallest stride out of the ready queue
     pub fn fetch(&mut self) -> Option<Arc<TaskControlBlock>> {
-        self.ready_queue.pop_front()
+        if self.ready_queue.is_empty() {
+            return None;
+        }
+        let mut best = 0usize;
+        let mut best_stride = usize::MAX;
+        for (i, task) in self.ready_queue.iter().enumerate() {
+            let stride = task.inner_exclusive_access().stride;
+            if stride < best_stride {
+                best_stride = stride;
+                best = i;
+            }
+        }
+        let task = self.ready_queue.remove(best).unwrap();
+        let mut inner = task.inner_exclusive_access();
+        inner.stride += inner.pass;
+        drop(inner);
+        Some(task)
     }
 }
 
