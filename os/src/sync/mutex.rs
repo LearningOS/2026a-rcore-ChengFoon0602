@@ -12,6 +12,10 @@ pub trait Mutex: Sync + Send {
     fn lock(&self);
     /// Unlock the mutex
     fn unlock(&self);
+    /// Peek the task that will be woken by `unlock` (if any)
+    fn peek_woken(&self) -> Option<Arc<TaskControlBlock>> {
+        None
+    }
 }
 
 /// Spinlock Mutex struct
@@ -102,4 +106,10 @@ impl Mutex for MutexBlocking {
             mutex_inner.locked = false;
         }
     }
+    
+    fn peek_woken(&self) -> Option<Arc<TaskControlBlock>> {
+        let mutex_inner = self.inner.exclusive_access();
+        mutex_inner.wait_queue.front().cloned()
+    }
+
 }

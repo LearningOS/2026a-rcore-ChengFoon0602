@@ -49,6 +49,8 @@ pub struct ProcessControlBlockInner {
     pub semaphore_list: Vec<Option<Arc<Semaphore>>>,
     /// condvar list
     pub condvar_list: Vec<Option<Arc<Condvar>>>,
+    /// whether deadlock detection is enabled for this process
+    pub deadlock_detect: bool,
 }
 
 impl ProcessControlBlockInner {
@@ -119,6 +121,7 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
+                    deadlock_detect:false,
                 })
             },
         });
@@ -245,6 +248,7 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
+                    deadlock_detect:false,
                 })
             },
         });
@@ -283,3 +287,108 @@ impl ProcessControlBlock {
         self.pid.0
     }
 }
+
+/// Banker's safety algorithm
+fn bankers_is_safe(
+    available: Vec<usize>,
+    allocation: Vec<Vec<usize>>,
+    need: Vec<Vec<usize>>,
+) -> bool {
+    let n = allocation.len();
+    if n == 0 || available.is_empty() {
+        return true;
+    }
+    let m = available.len();
+    let mut work = available;
+    let mut finish = vec![false; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..n {
+            if finish[i] {
+                continue;
+            }
+            if (0..m).all(|j| need[i][j] <= work[j]) {
+                for j in 0..m {
+                    work[j] += allocation[i][j];
+                }
+                finish[i] = true;
+                changed = true;
+            }
+        }
+    }
+    finish.iter().all(|&f| f)
+}
+
+impl ProcessControlBlock {
+    /// Check whether the current mutex allocation state is safe (deadlock detection)
+    pub fn mutex_deadlock_check(&self) -> bool {
+        let inner = self.inner_exclusive_access();
+        let m = inner.mutex_list.len();
+        let n = inner.tasks.len();
+        if m == 0 || n == 0 {
+            return true;
+        }
+        let mut allocation = vec![vec![0usize; m]; n];
+        let mut need = vec![vec![0usize; m]; n];
+        let mut held = vec![0usize; m];
+        for (i, task_opt) in inner.tasks.iter().enumerate() {
+            if let Some(task) = task_opt {
+                let task_inner = task.inner_exclusive_access();
+                for &mid in task_inner.mutex_alloc.iter() {
+                    if mid < m {
+                        allocation[i][mid] += 1;
+                        held[mid] += 1;
+                    }
+                }
+                if let Some(mid) = task_inner.mutex_need {
+                    if mid < m {
+                        need[i][mid] = 1;
+                    }
+                }
+            }
+        }
+        let available: Vec<usize> = (0..m)
+            .map(|j| 1usize.saturating_sub(held[j]))
+            .collect();
+        bankers_is_safe(available, allocation, need)
+    }
+
+    /// Check whether the current semaphore allocation state is safe (deadlock detection)
+    pub fn semaphore_deadlock_check(&self) -> bool {
+        let inner = self.inner_exclusive_access();
+        let m = inner.semaphore_list.len();
+        let n = inner.tasks.len();
+        if m == 0 || n == 0 {
+            return true;
+        }
+        let mut allocation = vec![vec![0usize; m]; n];
+        let mut need = vec![vec![0usize; m]; n];
+        let mut available = vec![0usize; m];
+        for (j, sem_opt) in inner.semaphore_list.iter().enumerate() {
+            if let Some(sem) = sem_opt {
+                let sem_inner = sem.inner.exclusive_access();
+                if sem_inner.count > 0 {
+                    available[j] = sem_inner.count as usize;
+                }
+            }
+        }
+        for (i, task_opt) in inner.tasks.iter().enumerate() {
+            if let Some(task) = task_opt {
+                let task_inner = task.inner_exclusive_access();
+                for &sid in task_inner.sem_alloc.iter() {
+                    if sid < m {
+                        allocation[i][sid] += 1;
+                    }
+                }
+                if let Some(sid) = task_inner.sem_need {
+                    if sid < m {
+                        need[i][sid] = 1;
+                    }
+                }
+            }
+        }
+        bankers_is_safe(available, allocation, need)
+    }
+}
+
